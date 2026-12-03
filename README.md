@@ -87,5 +87,5 @@ S,<3초간 바이트>,<정상 프레임>,<버린 프레임>     상태
 ## 남은 일
 
 - 정제 계산을 펌웨어로 옮기기 (보드가 스스로 인원 판단)
-- 1분 평균·최대 인원을 서버(Spring Boot on Render → Supabase)로 HTTPS 전송, 끊기면 쌓아 두었다 재전송
+- 1분 평균·최대 인원을 서버(https://api.stdiodh.cloud, `POST /api/devices/{id}/reports`)로 HTTPS 전송, 끊기면 쌓아 두었다 재전송
 - 설치 높이·각도에 맞춘 좌표 변환과 기준값 확정 (시험 계획은 프로젝트 문서 참고)
