@@ -8,7 +8,6 @@
 |---|---|
 | `firmware/radar_wifi/` | **현재 쓰는 펌웨어.** 센서 좌표 모드 + Wi-Fi. 보드가 실시간 화면과 데이터(`/data`)를 직접 제공 |
 | `firmware/radar_position/` | Wi-Fi 없이 USB 시리얼로만 좌표를 내보내는 펌웨어 (PC 모니터용) |
-| `firmware/count_mode/` | 처음 쓰던 인원수 전용 펌웨어 (센서 `AT+DEBUG=0`, 인원이 바뀔 때만 숫자 1개) |
 | `monitor/` | 실시간 화면(`index.html`)과 USB 시리얼 → 웹 중계 서버(`server.ps1`, 설치 필요 없음) |
 
 ## 배선
