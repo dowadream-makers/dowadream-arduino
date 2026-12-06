@@ -83,8 +83,31 @@ S,<3초간 바이트>,<정상 프레임>,<버린 프레임>     상태
 
 값은 화면 왼쪽 막대로 바꿀 수 있고 브라우저에 저장됩니다. 지금은 이 계산이 브라우저에서 돌고, 서버로 보내려면 펌웨어로 옮겨야 합니다.
 
+## 보드 안 인원 계산 (2026-12-06 추가)
+
+`monitor/index.html`의 정제 계산(DBSCAN → 사람 잇기 → 확정·유지)을 `firmware/radar_wifi/counter.h`로 옮겨, 보드가 스스로 인원을 판단합니다.
+
+| 줄 | 뜻 |
+|---|---|
+| `C,<감지>,<구역 안>,<대기>,<묶음 수>,<센서 추적 수>` | 1초마다. 대기 = 구역 안에 `dwell`초 이상 머문 사람 |
+| `H,<id>,<가로 mm>,<앞 mm>,<머문 초>,<구역 안 0/1>` | 1초마다, 확정된 사람 한 명씩 |
+| `R,<평균 대기>,<최대 대기>,<표본 수>` | `report`초마다 (서버 전송용 값) |
+
+- HTTP: `GET /count` → `{"people","inZone","waiting","sensorTracks","uptime"}`, `POST /cmd?c=<명령>`
+- USB 시리얼(또는 `/cmd`) 명령: `show`(설정 보기), `set 이름=값`(보드에 저장), `demo`(3초 머물면 대기·10초 보고·끊김 3초), `normal`(30초·60초·5초), `cfg`(센서 설정 읽기), `AT+...`(센서로 그대로), `xAT+...`(센서 답을 16진으로 보기)
+- 설정 이름: `mount`(0 천장, 1 벽), `src`(0 반사점, 1 센서 자체 추적), `eps`, `minPts`, `win`, `conf`, `hold`, `minR`, `maxR`, `zx0` `zx1` `zy0` `zy1`(대기 구역, m), `dwell`, `report`
+
+## 센서 설정값 (2026-12-06 실제 장치에서 확인)
+
+`AT+READ` 결과: 펌웨어 `NOP_1.07-02`, `detectionHeight 300`, `Range 450`, `Sen 4`, 경계 X·Y ±450cm, `Moving target 11`, `Static target 10`, `Target exit 0.5`.
+동작 확인한 명령: `AT+STOP`, `AT+START`, `AT+READ`(멈춘 상태에서만), `AT+DEBUG=2`, `AT+HEIGHTD=<cm>`, `AT+RANGE=<cm>`, `AT+Static=<100ms>`, `AT+DPKTH=<1~9>`. 안 되는 것: `AT+VERSION`.
+설명서(Hi-Link HLK-LD6001A-60G Manual V1.1)의 나머지: `AT+XPosiD/XNegaD/YPosiD/YNegaD=<cm>`(감지 경계), `AT+Moving=<100ms>`, `AT+Exit=<100ms>`, `AT+RESTORE`(공장값).
+
+**설치 방향이 중요합니다.** 설명서상 이 센서는 천장에 안테나가 아래를 향하게(높이 2.5~3.0m) 다는 제품이고, X·Y가 바닥 평면, Z가 높이입니다. 문 위 벽에서 앞을 보게 달면 센서의 자체 추적이 거의 동작하지 않습니다(그래서 앞 거리가 Z로 나왔던 것). 천장(또는 문틀에서 앞으로 나온 받침)에 아래를 보게 달고 `set mount=0`, `AT+HEIGHTD=<실제 높이 cm>`, 대기 구역에 맞춘 경계를 주는 것이 정확도를 올리는 첫 단계입니다.
+전원은 3.3V(3.0~3.6V 한계)이며 송신 순간 530mA까지 쓰므로 1A 이상 공급이 필요합니다. 5V를 직접 넣으면 안 됩니다.
+
 ## 남은 일
 
-- 정제 계산을 펌웨어로 옮기기 (보드가 스스로 인원 판단)
-- 1분 평균·최대 인원을 서버(https://dowadream-api.stdiodh.cloud, `POST /api/devices/{id}/reports`)로 HTTPS 전송, 끊기면 쌓아 두었다 재전송
-- 설치 높이·각도에 맞춘 좌표 변환과 기준값 확정 (시험 계획은 프로젝트 문서 참고)
+- 천장 설치 상태에서 실제 사람으로 검증 (0~4명, 앉음/서 있음, 문 앞 지나감) 후 `eps`·`minPts`·`dwell` 확정
+- 천장 설치에서 센서 자체 추적(`set src=1`)과 반사점 계산 중 더 정확한 쪽 선택
+- `R` 값을 서버(https://dowadream-api.stdiodh.cloud, `POST /api/devices/{id}/reports`)로 HTTPS 전송, 끊기면 쌓아 두었다 재전송

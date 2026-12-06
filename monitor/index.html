@@ -73,6 +73,7 @@
       <div class="big"><span class="n" id="count">–</span><span class="u">명</span></div>
       <div class="sub2" id="since">데이터 기다리는 중</div>
       <div class="zoneN" id="zoneBox">대기 구역 안: <b id="zoneCount">–</b>명</div>
+      <div class="zoneN" id="boardBox" style="display:none;background:#eef2fb">보드 판단: 감지 <b id="bPeople">–</b> · 구역 <b id="bZone">–</b> · 대기 <b id="bWait">–</b>명<div class="sub2" id="bRep"></div></div>
     </section>
 
     <section class="card">
@@ -195,6 +196,10 @@ function onLine(o){
   if (L.startsWith('T,')) { const a=L.split(',').map(Number);
     const [vx0,vy0]=toView(a[2],a[3],a[4]); autoAxis(a[3],a[4]); frameT.push({id:a[1], x:vx0, y:vy0, rx:a[2]/1000, ry:a[3]/1000, rz:a[4]/1000, vx:(a[5]||0)/1000, vy:(fwdAxis()==='z'?0:(a[6]||0)/1000)}); return; }
   if (L.startsWith('F,')) { setMode('pos'); endFrame(o.t); framePts=[]; frameT=[]; return; }
+  if (L.startsWith('C,')) { const a=L.split(',').map(Number); $('boardBox').style.display='';
+    $('bPeople').textContent=a[1]; $('bZone').textContent=a[2]; $('bWait').textContent=a[3]; return; }
+  if (L.startsWith('H,')) return;
+  if (L.startsWith('R,')) { const a=L.split(','); $('bRep').textContent=fmt(o.t)+' 보고: 평균 '+a[1]+'명, 최대 '+a[2]+'명'; return logRaw(o,'cnt'); }
   if (L.startsWith('S,')) { const a=L.split(',').map(Number); lastStatAt=o.t;
     $('sBytes').textContent=a[1]; $('sBad').textContent=a[3]; logRaw(o); return; }
   if ((m = L.match(/레이더 인원:\s*(\d+)\s*명/))) { setMode('count'); lastFrameAt=o.t; setCount(+m[1], null, o.t); return logRaw(o,'cnt'); }

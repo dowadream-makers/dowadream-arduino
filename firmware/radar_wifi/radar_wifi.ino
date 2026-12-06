@@ -17,6 +17,7 @@
 #include <ESPmDNS.h>
 #include <Preferences.h>
 #include "page.h"
+#include "counter.h"
 #include "soc/soc.h"
 #include "soc/rtc_cntl_reg.h"
 // 시험용: USB 전원이 약해 Wi-Fi 켤 때 전압 감시(Brownout)가 보드를 재시작시킴 -> 임시로 끔.
@@ -33,6 +34,11 @@ static uint8_t buf[6144];
 static size_t blen = 0;
 uint32_t rxBytes = 0, okFrames = 0, badFrames = 0, lastStat = 0, lastOk = 0;
 static const uint8_t HEAD[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+
+// ---------------- 보드 안 인원 계산 ----------------
+PeopleCounter counter;
+Preferences cprefs;          // 인원 계산 설정 (NVS 'count')
+uint32_t lastCount = 0;
 
 // ---------------- Wi-Fi / 웹 ----------------
 WebServer server(80);
@@ -76,6 +82,75 @@ void dropFront(size_t n) {
   blen -= n;
 }
 
+// 센서가 보내는 글자 답(AT+OK, AT+READ의 {...})을 바이너리 프레임 사이에서 골라 '# 센서:' 줄로 내보냄
+String sensorText;
+void sensorByte(uint8_t c) {
+  if (sensorText.startsWith("{")) {          // AT+READ 답은 여러 줄짜리 {...}
+    if (c == '}') { sensorText += '}'; sensorText.replace("\"", ""); emit("# 센서: " + sensorText); sensorText = ""; }
+    else if (c == '\t' || c == '\r') {}
+    else if (c == '\n') sensorText += ' ';
+    else if (c >= 0x20 && c < 0x7F && sensorText.length() < 800) sensorText += (char)c;
+    else sensorText = "";
+    return;
+  }
+  if (c == '\n' || c == '\r') {
+    if (sensorText.startsWith("AT") || sensorText.startsWith("{")) emit("# 센서: " + sensorText);
+    sensorText = "";
+  } else if (c >= 0x20 && c < 0x7F) {
+    if (sensorText.length() < 800) sensorText += (char)c;
+  } else sensorText = "";
+}
+
+// USB 시리얼 명령: 한 줄씩. "AT+..." 는 센서로 그대로 전달.
+//   r = 센서 다시 설정, w = Wi-Fi 설정 지우고 재시작, cfg = 센서 설정값 읽기(AT+READ, 잠깐 멈췄다 다시 시작)
+void runCommand(String cmd) {
+  cmd.trim();
+  if (!cmd.length()) return;
+  if (cmd == "r") startRadar();
+  else if (cmd == "w") { prefs.clear(); emit("# Wi-Fi 설정 지움 -> 재시작"); delay(300); ESP.restart(); }
+  else if (cmd == "cfg") {
+    emit("# 센서 설정값 읽기");
+    radar.print("AT+STOP\n"); delay(400);
+    radar.print("AT+READ\n");
+    uint32_t t = millis();
+    while (millis() - t < 2500) { while (radar.available()) sensorByte(radar.read()); delay(5); }
+    startRadar();
+  } else if (cmd == "show") emit("# 인원 계산 설정: " + counter.describe());
+  else if (cmd.startsWith("set ")) {           // 예: set dwell=30
+    String kv = cmd.substring(4); int eq = kv.indexOf('=');
+    if (eq > 0 && counter.set(cprefs, kv.substring(0, eq), kv.substring(eq + 1))) { counter.reset(); emit("# 바꿈: " + counter.describe()); }
+    else emit("# 설정 이름을 모름: " + kv);
+  } else if (cmd == "demo") {                  // 시연용: 3초 머물면 대기, 10초마다 보고, 끊김 3초
+    counter.set(cprefs, "dwell", "3"); counter.set(cprefs, "report", "10"); counter.set(cprefs, "hold", "3");
+    counter.reset(); emit("# 시연 모드: " + counter.describe());
+  } else if (cmd == "normal") {                // 병원 설치용 기본값
+    counter.set(cprefs, "dwell", "30"); counter.set(cprefs, "report", "60"); counter.set(cprefs, "hold", "5");
+    counter.reset(); emit("# 기본 모드: " + counter.describe());
+  } else if (cmd.startsWith("xAT")) {   // 진단용: 보내고 2초 동안 받은 바이트를 그대로(글자/16진) 보여 줌
+    cmd.remove(0, 1);
+    while (radar.available()) radar.read();
+    radar.print(cmd + "\n");
+    String s = "# 답(" + cmd + "): "; uint32_t t = millis(); int n = 0;
+    while (millis() - t < 2000 && n < 600) {
+      while (radar.available() && n < 600) { int c = radar.read(); n++;
+        if (c >= 0x20 && c < 0x7F) s += (char)c; else { char hx[6]; snprintf(hx, 6, "<%02X>", c); s += hx; } }
+      delay(2);
+    }
+    emit(s);
+  } else if (cmd.startsWith("AT")) { emit("# 센서로 보냄: " + cmd); radar.print(cmd + "\n"); }
+  else emit("# 모르는 명령: " + cmd);
+}
+String usbLine; uint32_t usbLast = 0;
+void pollUsbCommands() {
+  while (Serial.available()) {
+    char c = Serial.read(); usbLast = millis();
+    if (c == '\n' || c == '\r') { runCommand(usbLine); usbLine = ""; }
+    else if (usbLine.length() < 120) usbLine += c;
+  }
+  // 줄바꿈 없이 한 글자만 보낸 경우(예전 방식 'r', 'w')
+  if (usbLine.length() == 1 && millis() - usbLast > 300) { runCommand(usbLine); usbLine = ""; }
+}
+
 bool parseOne() {
   size_t h = 0;
   while (h + 8 <= blen && memcmp(buf + h, HEAD, 8) != 0) h++;
@@ -92,6 +167,17 @@ bool parseOne() {
   if (!ok) { badFrames++; dropFront(1); return true; }
 
   int np = plen / 25, stepP = np > MAX_POINTS ? (np + MAX_POINTS - 1) / MAX_POINTS : 1;
+  uint32_t now = millis();
+  for (int i = 0; i < np; i++) {              // 인원 계산에는 줄이지 않은 모든 점을 씀
+    const uint8_t *p = buf + 24 + i * 25;
+    counter.addPoint(f32(p), f32(p + 4), f32(p + 8), now);
+  }
+  for (uint32_t i = 0; i < tlen / 32; i++) {
+    const uint8_t *t = buf + 32 + plen + i * 32;
+    counter.addSensorTrack(f32(t + 8), f32(t + 12), f32(t + 16));
+  }
+  counter.endFrame(now);
+  counter.rawSensor = tlen / 32;
   for (int i = 0; i < np; i += stepP) {
     const uint8_t *p = buf + 24 + i * 25;
     emitf("P,%d,%d,%d", mm(f32(p)), mm(f32(p + 4)), mm(f32(p + 8)));
@@ -170,6 +256,17 @@ void handleSave() {
 
 void setupRoutes() {
   server.on("/data", handleData);
+  server.on("/count", []() {     // 보드가 판단한 현재 인원 (서버·시연 페이지용)
+    char s[200];
+    snprintf(s, sizeof(s), "{\"people\":%d,\"inZone\":%d,\"waiting\":%d,\"sensorTracks\":%d,\"uptime\":%lu}",
+             counter.people, counter.inZone, counter.waiting, counter.rawSensor, (unsigned long)(millis() / 1000));
+    server.sendHeader("Access-Control-Allow-Origin", "*");
+    server.send(200, "application/json", s);
+  });
+  server.on("/cmd", HTTP_POST, []() {   // 시리얼 명령과 같은 것 (예: set dwell=30, demo, show)
+    runCommand(server.arg("c"));
+    server.send(200, "application/json", "{\"ok\":true}");
+  });
   server.on("/reset", HTTP_POST, []() { server.send(200, "application/json", "{\"ok\":true}"); delay(300); ESP.restart(); });
   server.on("/save", HTTP_POST, handleSave);
   server.on("/wifi", []() { server.send(200, "text/html; charset=utf-8", setupPage("")); });
@@ -237,8 +334,11 @@ void setup() {
   radar.setRxBufferSize(8192);
   radar.begin(RADAR_BAUD, SERIAL_8N1, RADAR_RX, RADAR_TX);
   prefs.begin("wifi", false);
+  cprefs.begin("count", false);
+  counter.load(cprefs);
   delay(800);
   emit("# 도와드림 LD6001A Wi-Fi 펌웨어");
+  emit("# 인원 계산 설정: " + counter.describe());
   setupRoutes();
   startRadar();
   delay(500);
@@ -249,7 +349,7 @@ void setup() {
 
 void loop() {
   while (radar.available()) {
-    int c = radar.read(); rxBytes++;
+    int c = radar.read(); rxBytes++; sensorByte(c);
     if (blen < sizeof(buf)) buf[blen++] = (uint8_t)c; else { dropFront(sizeof(buf) / 2); badFrames++; }
   }
   while (parseOne()) {}
@@ -259,11 +359,7 @@ void loop() {
   }
   keepWifi();
 
-  if (Serial.available()) {
-    char c = Serial.read();
-    if (c == 'r') startRadar();
-    if (c == 'w') { prefs.clear(); emit("# Wi-Fi 설정 지움 -> 재시작"); delay(300); ESP.restart(); }
-  }
+  pollUsbCommands();
 
   if (millis() - lastStat >= 3000) {
     lastStat = millis();
@@ -275,6 +371,15 @@ void loop() {
     }
     rxBytes = okFrames = badFrames = 0;
     if (millis() - lastOk > 10000) { emit("# 10초간 프레임 없음 -> 센서 다시 설정"); startRadar(); lastOk = millis(); }
+  }
+  if (millis() - lastCount >= 1000) {         // 1초마다 보드가 판단한 인원
+    lastCount = millis();
+    emitf("C,%d,%d,%d,%d,%d", counter.people, counter.inZone, counter.waiting, counter.clustersNow, counter.rawSensor);
+    PeopleCounter::Pub ps[16]; int n = counter.list(ps, 16, millis());
+    for (int i = 0; i < n; i++)
+      emitf("H,%d,%d,%d,%d,%d", ps[i].id, (int)lroundf(ps[i].a * 1000), (int)lroundf(ps[i].b * 1000), (int)ps[i].stay, ps[i].zone ? 1 : 0);
+    float avg; int mx, smp;
+    if (counter.reportDue(millis(), avg, mx, smp)) emitf("R,%.2f,%d,%d", avg, mx, smp);
   }
   if (millis() - lastIpMsg >= 30000) {
     lastIpMsg = millis();
