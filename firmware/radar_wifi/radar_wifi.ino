@@ -16,8 +16,11 @@
 #include <DNSServer.h>
 #include <ESPmDNS.h>
 #include <Preferences.h>
+#include <ArduinoOTA.h>
+#include <Update.h>
 #include "page.h"
 #include "counter.h"
+#include "status_led.h"
 #include "soc/soc.h"
 #include "soc/rtc_cntl_reg.h"
 // 시험용: USB 전원이 약해 Wi-Fi 켤 때 전압 감시(Brownout)가 보드를 재시작시킴 -> 임시로 끔.
@@ -39,6 +42,20 @@ static const uint8_t HEAD[8] = {1, 2, 3, 4, 5, 6, 7, 8};
 PeopleCounter counter;
 Preferences cprefs;          // 인원 계산 설정 (NVS 'count')
 uint32_t lastCount = 0;
+StatusLed led;
+uint32_t ledTestUntil = 0;
+// Wi-Fi로 펌웨어 올리기(OTA): 비밀번호를 USB로 'set otaPass=...' 해 둔 보드만, 켜진 뒤 10분 동안만 받음
+bool otaOn = false, updAuth = false;
+void startOta() {
+  String pw = cprefs.getString("otaPass", "");
+  if (!pw.length() || otaOn || WiFi.status() != WL_CONNECTED) return;
+  ArduinoOTA.setHostname("dowadream");
+  ArduinoOTA.setPassword(pw.c_str());
+  ArduinoOTA.onStart([]() { radar.print("AT+STOP\n"); Serial.println("# Wi-Fi 업로드 시작"); });
+  ArduinoOTA.begin();
+  otaOn = true;
+  emit("# Wi-Fi 업로드(OTA) 받는 중: 켜진 뒤 10분 동안");
+}
 
 // ---------------- Wi-Fi / 웹 ----------------
 WebServer server(80);
@@ -116,11 +133,18 @@ void runCommand(String cmd) {
     while (millis() - t < 2500) { while (radar.available()) sensorByte(radar.read()); delay(5); }
     startRadar();
   } else if (cmd == "show") emit("# 인원 계산 설정: " + counter.describe());
-  else if (cmd.startsWith("set ")) {           // 예: set dwell=30
+  else if (cmd.startsWith("set ") && !cmd.startsWith("set led") && !cmd.startsWith("set otaPass")) {   // 예: set dwell=30
     String kv = cmd.substring(4); int eq = kv.indexOf('=');
     if (eq > 0 && counter.set(cprefs, kv.substring(0, eq), kv.substring(eq + 1))) { counter.reset(); emit("# 바꿈: " + counter.describe()); }
     else emit("# 설정 이름을 모름: " + kv);
-  } else if (cmd == "demo") {                  // 시연용: 3초 머물면 대기, 10초마다 보고, 끊김 3초
+  } else if (cmd.startsWith("set ledPin=") || cmd.startsWith("set ledBri=")) {   // LED 핀(48 또는 38), 밝기 0~255
+    int v = cmd.substring(cmd.indexOf('=') + 1).toInt();
+    if (cmd.indexOf("ledPin") > 0) cprefs.putInt("ledPin", v); else cprefs.putInt("ledBri", v);
+    led.write0(); led.begin(cprefs.getInt("ledPin", -1), cprefs.getInt("ledBri", 40));
+    emitf("# LED 핀 %d, 밝기 %d", led.pin, led.bright);
+  } else if (cmd.startsWith("set otaPass=")) { cprefs.putString("otaPass", cmd.substring(12)); emit("# OTA 비밀번호 저장, 재시작하면 적용"); }
+  else if (cmd == "led test") { ledTestUntil = millis() + 8000; emit("# LED 시험: 빨-초-파-흰 8초"); }
+  else if (cmd == "demo") {                  // 시연용: 3초 머물면 대기, 10초마다 보고, 끊김 3초
     counter.set(cprefs, "dwell", "3"); counter.set(cprefs, "report", "10"); counter.set(cprefs, "hold", "3");
     counter.reset(); emit("# 시연 모드: " + counter.describe());
   } else if (cmd == "normal") {                // 병원 설치용 기본값
@@ -224,38 +248,106 @@ void handleData() {
   server.send(200, "application/json; charset=utf-8", out);
 }
 
+// ---- 저장된 Wi-Fi 여러 개 (병원, 시연장, 휴대폰 핫스팟 등 최대 5개). 켤 때 주변에서 가장 센 것에 붙음 ----
+const int NSAVED = 5;
+String savedSsid(int i) { return prefs.getString(("s" + String(i)).c_str(), ""); }
+String savedPass(int i) { return prefs.getString(("p" + String(i)).c_str(), ""); }
+void migrateOldWifi() {          // 예전 펌웨어의 ssid/pass 한 개를 0번 칸으로 옮김
+  String o = prefs.getString("ssid", "");
+  if (o.length() && !savedSsid(0).length()) { prefs.putString("s0", o); prefs.putString("p0", prefs.getString("pass", "")); }
+  if (o.length()) { prefs.remove("ssid"); prefs.remove("pass"); }
+}
+void saveWifi(const String &ssid, const String &pass) {   // 같은 이름이면 덮어쓰고, 새 이름은 맨 앞에 (가장 오래된 것이 밀려남)
+  String s[NSAVED], p[NSAVED]; int n = 0;
+  s[n] = ssid; p[n] = pass; n++;
+  for (int i = 0; i < NSAVED && n < NSAVED; i++) { String x = savedSsid(i); if (x.length() && x != ssid) { s[n] = x; p[n] = savedPass(i); n++; } }
+  for (int i = 0; i < NSAVED; i++) { prefs.putString(("s" + String(i)).c_str(), i < n ? s[i] : ""); prefs.putString(("p" + String(i)).c_str(), i < n ? p[i] : ""); }
+}
+bool anySaved() { for (int i = 0; i < NSAVED; i++) if (savedSsid(i).length()) return true; return false; }
+// 주변을 스캔해서 저장된 것 중 가장 센 Wi-Fi 번호 (-1 = 없음)
+int bestSaved() {
+  int n = WiFi.scanNetworks(), best = -1, bestRssi = -999;
+  for (int k = 0; k < n; k++) for (int i = 0; i < NSAVED; i++)
+    if (savedSsid(i).length() && WiFi.SSID(k) == savedSsid(i) && WiFi.RSSI(k) > bestRssi) { best = i; bestRssi = WiFi.RSSI(k); }
+  return best;
+}
+
+String htmlEsc(String s) { s.replace("&", "&amp;"); s.replace("'", "&#39;"); s.replace("<", "&lt;"); s.replace("\"", "&quot;"); return s; }
+
 String setupPage(const String &msg) {
   int n = WiFi.scanNetworks();
   String h = F("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
                "<title>도와드림 Wi-Fi 설정</title><style>body{font:16px system-ui;margin:24px;max-width:420px}"
                "select,input,button{font:inherit;width:100%;padding:10px;margin:6px 0;box-sizing:border-box}"
-               "button{background:#2f6fde;color:#fff;border:0;border-radius:8px}</style>"
+               "button{background:#2f6fde;color:#fff;border:0;border-radius:8px}.g{color:#666;font-size:14px}</style>"
                "<h2>도와드림 장치 Wi-Fi 설정</h2>");
+  if (WiFi.status() == WL_CONNECTED)
+    h += "<p>지금 연결: <b>" + htmlEsc(WiFi.SSID()) + "</b> (" + WiFi.localIP().toString() + ", " + String(WiFi.RSSI()) + "dBm)</p>";
+  else h += F("<p>지금 인터넷 Wi-Fi에 연결되어 있지 않습니다.</p>");
   if (msg.length()) h += "<p style='color:#d64545'>" + msg + "</p>";
   h += F("<form method=post action=/save><label>Wi-Fi 이름</label><select name=ssid>");
   for (int i = 0; i < n; i++) {
     String s = WiFi.SSID(i); if (!s.length()) continue;
-    String e = s; e.replace("'", "&#39;"); e.replace("<", "&lt;");
-    h += "<option value='" + e + "'>" + e + " (" + String(WiFi.RSSI(i)) + "dBm)</option>";
+    String e = htmlEsc(s);
+    h += "<option value='" + e + "'>" + e + " (" + String(WiFi.RSSI(i)) + "dBm" + (WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? ", 비밀번호 없음" : "") + ")</option>";
   }
-  h += F("</select><label>목록에 없으면 직접 입력</label><input name=ssid2 placeholder='Wi-Fi 이름'>"
+  h += F("</select><label>목록에 없으면 직접 입력 (숨긴 Wi-Fi)</label><input name=ssid2 placeholder='Wi-Fi 이름'>"
          "<label>비밀번호</label><input name=pass type=password>"
-         "<button>저장하고 연결</button></form><p style='color:#666;font-size:14px'>2.4GHz Wi-Fi만 됩니다. 저장하면 장치가 재시작합니다.</p>");
+         "<button>저장하고 연결</button></form>"
+         "<p class=g>2.4GHz Wi-Fi만 됩니다(아이폰 핫스팟은 '호환성 최대화' 켜기). 로그인 화면이 뜨는 공용 Wi-Fi(카페·병원 손님용)는 안 됩니다. 최대 5개까지 기억하고, 켤 때 주변에서 가장 센 것에 붙습니다.</p>");
+  String saved;
+  for (int i = 0; i < NSAVED; i++) if (savedSsid(i).length()) saved += "<li>" + htmlEsc(savedSsid(i)) + "</li>";
+  if (saved.length()) h += "<p class=g>저장된 Wi-Fi:</p><ul class=g>" + saved + "</ul><form method=post action=/forget><button style='background:#999'>저장된 Wi-Fi 모두 지우기</button></form>";
+  h += F("<p><a href=/>실시간 화면으로</a></p>");
   return h;
 }
 
+// 저장하고 재시작 없이 바로 연결 시도. 보드 자체 Wi-Fi는 켜 둔 채로 결과(새 IP)를 같은 화면에서 보여 줌
+String pendingSsid; uint32_t pendingAt = 0;
 void handleSave() {
   String ssid = server.arg("ssid2").length() ? server.arg("ssid2") : server.arg("ssid");
-  prefs.putString("ssid", ssid);
-  prefs.putString("pass", server.arg("pass"));
-  server.send(200, "text/html; charset=utf-8",
-              "<meta charset=utf-8><h2>저장했습니다</h2><p>장치가 재시작해서 '" + ssid + "'에 연결합니다. 휴대폰을 같은 Wi-Fi로 돌려놓고 http://dowadream.local 을 열어 보세요. 연결이 안 되면 이 보드 Wi-Fi(Dowadream-Setup)가 다시 열리고, http://192.168.4.1 에서 화면을 볼 수 있습니다.</p>");
-  delay(1500);
-  ESP.restart();
+  ssid.trim();
+  if (!ssid.length()) { server.send(200, "text/html; charset=utf-8", setupPage("Wi-Fi 이름이 비어 있습니다.")); return; }
+  saveWifi(ssid, server.arg("pass"));
+  emitf("# Wi-Fi '%s' 저장, 연결 시도", ssid.c_str());
+  String h = F("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+               "<style>body{font:16px system-ui;margin:24px;max-width:420px}b{font-size:20px}</style>"
+               "<h2>연결하는 중…</h2><p id=m>최대 20초 걸립니다. 이 화면을 닫지 마세요.</p>"
+               "<script>let n=0;async function t(){n++;try{const r=await(await fetch('/wifistatus')).json();"
+               "if(r.ok){document.querySelector('h2').textContent='연결됐습니다';document.getElementById('m').innerHTML="
+               "'<b>'+r.ssid+'</b>에 연결. 장치 주소: <b>http://'+r.ip+'</b><br><br>휴대폰을 같은 Wi-Fi로 바꾼 뒤 위 주소를 여세요. (http://dowadream.local 도 됩니다.) 이 설정용 Wi-Fi(Dowadream-Setup)는 3분 뒤 꺼집니다.';return}"
+               "if(r.fail||n>25){document.querySelector('h2').textContent='연결 실패';document.getElementById('m').innerHTML="
+               "'비밀번호나 2.4GHz 여부를 확인해 주세요. <a href=/wifi>다시 설정</a>';return}}catch(e){}setTimeout(t,1000)}setTimeout(t,2000)</script>");
+  server.send(200, "text/html; charset=utf-8", h);
+  delay(300);
+  if (!portalMode) {       // 다른 Wi-Fi로 옮기는 중 접속이 끊겨도 설정용 Wi-Fi로 다시 들어올 수 있게
+    WiFi.mode(WIFI_AP_STA); WiFi.softAP("Dowadream-Setup"); dns.start(53, "*", WiFi.softAPIP()); portalMode = true; portalSince = millis();
+  }
+  WiFi.disconnect(false);
+  WiFi.begin(ssid.c_str(), server.arg("pass").c_str());
+  pendingSsid = ssid; pendingAt = millis();
 }
-
 void setupRoutes() {
   server.on("/data", handleData);
+  // HTTP로 펌웨어 올리기: curl -F "f=@radar_wifi.ino.bin" "http://<IP>/update?pw=<비밀번호>"
+  // (ArduinoOTA는 PC 방화벽이 보드의 되접속을 막아서 이 방식을 씀) 비밀번호가 저장된 보드에서, 켜진 뒤 10분 안에만
+  server.on("/update", HTTP_POST, []() {
+    bool ok = !Update.hasError() && updAuth;
+    server.send(ok ? 200 : 403, "text/plain", ok ? "OK, 재시작" : "거부 또는 실패");
+    if (ok) { delay(500); ESP.restart(); }
+  }, []() {
+    HTTPUpload &u = server.upload();
+    if (u.status == UPLOAD_FILE_START) {
+      String pw = cprefs.getString("otaPass", "");
+      updAuth = pw.length() && server.arg("pw") == pw && millis() < 600000;
+      if (!updAuth) return;
+      radar.print("AT+STOP\n");
+      emit("# HTTP 펌웨어 업로드 시작");
+      Update.begin(UPDATE_SIZE_UNKNOWN);
+    } else if (!updAuth) return;
+    else if (u.status == UPLOAD_FILE_WRITE) Update.write(u.buf, u.currentSize);
+    else if (u.status == UPLOAD_FILE_END) Update.end(true);
+  });
   server.on("/count", []() {     // 보드가 판단한 현재 인원 (서버·시연 페이지용)
     char s[200];
     snprintf(s, sizeof(s), "{\"people\":%d,\"inZone\":%d,\"waiting\":%d,\"sensorTracks\":%d,\"uptime\":%lu}",
@@ -269,11 +361,23 @@ void setupRoutes() {
   });
   server.on("/reset", HTTP_POST, []() { server.send(200, "application/json", "{\"ok\":true}"); delay(300); ESP.restart(); });
   server.on("/save", HTTP_POST, handleSave);
+  server.on("/wifistatus", []() {
+    bool ok = WiFi.status() == WL_CONNECTED && (!pendingSsid.length() || WiFi.SSID() == pendingSsid);
+    bool fail = !ok && pendingAt && millis() - pendingAt > 20000;
+    String s = "{\"ok\":" + String(ok ? "true" : "false") + ",\"fail\":" + String(fail ? "true" : "false") +
+               ",\"ssid\":\"" + htmlEsc(WiFi.SSID()) + "\",\"ip\":\"" + WiFi.localIP().toString() + "\"}";
+    server.sendHeader("Cache-Control", "no-store");
+    server.send(200, "application/json", s);
+  });
+  server.on("/forget", HTTP_POST, []() {
+    for (int i = 0; i < NSAVED; i++) { prefs.remove(("s" + String(i)).c_str()); prefs.remove(("p" + String(i)).c_str()); }
+    server.send(200, "text/html; charset=utf-8", setupPage("저장된 Wi-Fi를 모두 지웠습니다."));
+  });
   server.on("/wifi", []() { server.send(200, "text/html; charset=utf-8", setupPage("")); });
   server.on("/", []() { server.send_P(200, "text/html; charset=utf-8", PAGE_HTML); });   // 실시간 화면 (인터넷 없어도 됨)
   server.onNotFound([]() {   // 보드 자체 Wi-Fi에 붙은 휴대폰의 자동 팝업: Wi-Fi 저장 전엔 설정, 후엔 실시간 화면
     if (portalMode) {
-      server.sendHeader("Location", prefs.getString("ssid", "").length() ? "http://192.168.4.1/" : "http://192.168.4.1/wifi");
+      server.sendHeader("Location", WiFi.status() == WL_CONNECTED ? "http://192.168.4.1/" : "http://192.168.4.1/wifi");
       server.send(302, "text/plain", "");
     } else server.send(404, "text/plain", "not found");
   });
@@ -290,15 +394,18 @@ void startPortal(const char *why) {
 
 void onConnected();
 void connectWifi() {
-  String ssid = prefs.getString("ssid", ""), pass = prefs.getString("pass", "");
-  if (!ssid.length()) { startPortal("저장된 Wi-Fi 없음"); return; }
+  migrateOldWifi();
+  if (!anySaved()) { startPortal("저장된 Wi-Fi 없음"); return; }
   WiFi.mode(WIFI_STA);
   WiFi.setTxPower(TX_POWER);
   WiFi.setHostname("dowadream");
+  int k = bestSaved();
+  if (k < 0) { startPortal("저장된 Wi-Fi가 주변에 없음"); return; }
+  String ssid = savedSsid(k), pass = savedPass(k);
   WiFi.begin(ssid.c_str(), pass.c_str());
   emitf("# Wi-Fi '%s' 연결 중...", ssid.c_str());
   uint32_t t = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t < 15000) { delay(200); }
+  while (WiFi.status() != WL_CONNECTED && millis() - t < 15000) { delay(40); led.update(); }
   if (WiFi.status() != WL_CONNECTED) { startPortal("Wi-Fi 연결 실패"); return; }
   onConnected();
 }
@@ -317,14 +424,25 @@ void keepWifi() {
   static bool wasUp = false;
   if (up && !wasUp && portalMode) onConnected();
   wasUp = up;
-  if (up) { lostSince = 0; return; }
+  static uint32_t upSince = 0;
+  if (up) {
+    lostSince = 0;
+    if (!upSince) upSince = millis();
+    if (pendingSsid.length() && WiFi.SSID() == pendingSsid) { emitf("# 새 Wi-Fi 연결됨: http://%s", WiFi.localIP().toString().c_str()); pendingSsid = ""; pendingAt = 0; }
+    if (portalMode && millis() - upSince > 180000) {   // 연결되고 3분 지나면 설정용 Wi-Fi 끄기
+      dns.stop(); WiFi.softAPdisconnect(true); WiFi.mode(WIFI_STA); portalMode = false;
+      emit("# 설정용 Wi-Fi(Dowadream-Setup) 끔");
+    }
+    return;
+  }
+  upSince = 0;
   if (!lostSince) lostSince = millis();
   if (!portalMode && millis() - lostSince > 60000) startPortal("Wi-Fi 1분 넘게 끊김");
-  String ssid = prefs.getString("ssid", "");
-  if (portalMode && ssid.length() && millis() - lastRetry > 120000) {
+  if (pendingAt && millis() - pendingAt < 25000) return;   // 방금 저장한 Wi-Fi 연결 시도 중
+  if (portalMode && anySaved() && millis() - lastRetry > 120000) {
     lastRetry = millis();
-    emitf("# 저장된 Wi-Fi '%s' 다시 찾는 중", ssid.c_str());
-    WiFi.begin(ssid.c_str(), prefs.getString("pass", "").c_str());
+    int k = bestSaved();
+    if (k >= 0) { emitf("# 저장된 Wi-Fi '%s' 다시 연결 시도", savedSsid(k).c_str()); WiFi.begin(savedSsid(k).c_str(), savedPass(k).c_str()); }
   }
 }
 
@@ -336,6 +454,8 @@ void setup() {
   prefs.begin("wifi", false);
   cprefs.begin("count", false);
   counter.load(cprefs);
+  led.begin(cprefs.getInt("ledPin", -1), cprefs.getInt("ledBri", 40));
+  led.set(StatusLed::BOOT);
   delay(800);
   emit("# 도와드림 LD6001A Wi-Fi 펌웨어");
   emit("# 인원 계산 설정: " + counter.describe());
@@ -358,8 +478,19 @@ void loop() {
     dns.processNextRequest();
   }
   keepWifi();
+  if (millis() < 600000) { startOta(); if (otaOn) ArduinoOTA.handle(); }
 
   pollUsbCommands();
+
+  // LED 상태
+  uint32_t nowL = millis();
+  if (nowL < ledTestUntil) led.set(StatusLed::TEST);
+  else if (nowL - lastOk > 3000) led.set(StatusLed::NO_SENSOR);
+  else if (portalMode && WiFi.status() != WL_CONNECTED) led.set(StatusLed::PORTAL);
+  else if (counter.waiting > 0) led.set(StatusLed::WAITING);
+  else if (counter.inZone > 0) led.set(StatusLed::PRESENT);
+  else led.set(StatusLed::IDLE);
+  led.update();
 
   if (millis() - lastStat >= 3000) {
     lastStat = millis();
