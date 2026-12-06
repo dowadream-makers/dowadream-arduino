@@ -21,6 +21,7 @@
 #include "page.h"
 #include "counter.h"
 #include "status_led.h"
+#include "reporter.h"
 #include "soc/soc.h"
 #include "soc/rtc_cntl_reg.h"
 // 시험용: USB 전원이 약해 Wi-Fi 켤 때 전압 감시(Brownout)가 보드를 재시작시킴 -> 임시로 끔.
@@ -71,11 +72,15 @@ const int RING = 1500;
 String ring[RING];
 uint32_t seqN = 0;
 
+SemaphoreHandle_t emitLock = xSemaphoreCreateMutex();   // 서버 전송 작업(다른 코어)도 줄을 내므로 잠금
 void emit(const String &s) {
+  xSemaphoreTake(emitLock, portMAX_DELAY);
   Serial.println(s);
   ring[seqN % RING] = s;
   seqN++;
+  xSemaphoreGive(emitLock);
 }
+Reporter rep;
 void emitf(const char *fmt, ...) {
   char tmp[160];
   va_list ap; va_start(ap, fmt); vsnprintf(tmp, sizeof(tmp), fmt, ap); va_end(ap);
@@ -132,10 +137,15 @@ void runCommand(String cmd) {
     uint32_t t = millis();
     while (millis() - t < 2500) { while (radar.available()) sensorByte(radar.read()); delay(5); }
     startRadar();
-  } else if (cmd == "show") emit("# 인원 계산 설정: " + counter.describe());
+  } else if (cmd == "show") { emit("# 인원 계산 설정: " + counter.describe()); emit("# " + rep.describe()); }
+  else if (cmd == "report now") {             // 지금 값으로 보고 하나를 바로 보냄 (전송 시험용)
+    uint32_t s = rep.push(counter.waiting, counter.waiting, 1, counter.people, counter.inZone, counter.waiting);
+    emitf("R,%.2f,%d,%d,%lu", (float)counter.waiting, counter.waiting, 1, (unsigned long)s);
+  }
   else if (cmd.startsWith("set ") && !cmd.startsWith("set led") && !cmd.startsWith("set otaPass")) {   // 예: set dwell=30
     String kv = cmd.substring(4); int eq = kv.indexOf('=');
-    if (eq > 0 && counter.set(cprefs, kv.substring(0, eq), kv.substring(eq + 1))) { counter.reset(); emit("# 바꿈: " + counter.describe()); }
+    if (eq > 0 && rep.set(kv.substring(0, eq), kv.substring(eq + 1))) emit("# 바꿈: " + rep.describe());
+    else if (eq > 0 && counter.set(cprefs, kv.substring(0, eq), kv.substring(eq + 1))) { counter.reset(); emit("# 바꿈: " + counter.describe()); }
     else emit("# 설정 이름을 모름: " + kv);
   } else if (cmd.startsWith("set ledPin=") || cmd.startsWith("set ledBri=")) {   // LED 핀(48 또는 38), 밝기 0~255
     int v = cmd.substring(cmd.indexOf('=') + 1).toInt();
@@ -327,6 +337,45 @@ void handleSave() {
   WiFi.begin(ssid.c_str(), server.arg("pass").c_str());
   pendingSsid = ssid; pendingAt = millis();
 }
+String settingsPage(const String &msg) {
+  const CounterCfg &c = counter.cfg;
+  auto row = [](const char *label, const char *name, const String &val, const char *hint) {
+    return String("<label>") + label + "</label><input name=" + name + " value='" + htmlEsc(val) + "'><div class=g>" + hint + "</div>";
+  };
+  String h = F("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+               "<title>도와드림 장치 설정</title><style>body{font:16px system-ui;margin:24px;max-width:520px}"
+               "input,select,textarea,button{font:inherit;width:100%;padding:9px;margin:4px 0;box-sizing:border-box}"
+               "button{background:#2f6fde;color:#fff;border:0;border-radius:8px;margin-top:14px}.g{color:#777;font-size:13px;margin-bottom:8px}"
+               "h3{margin:22px 0 6px;border-top:1px solid #ddd;padding-top:14px}</style><h2>도와드림 장치 설정</h2>");
+  if (msg.length()) h += "<p style='color:#1f9d55'>" + msg + "</p>";
+  char st[200];
+  snprintf(st, sizeof(st), "<p>지금: 감지 %d · 구역 %d · 대기 %d명 / 서버 전송 성공 %lu, 대기열 %d, 마지막 응답 %d</p>",
+           counter.people, counter.inZone, counter.waiting, (unsigned long)rep.sent, rep.pending(), rep.lastCode);
+  h += st;
+  h += F("<form method=post action=/settings><h3>동작 모드</h3><select name=mode><option value=''>그대로</option>"
+         "<option value=demo>시연 모드 (3초 머물면 대기, 10초마다 보고)</option><option value=normal>평소 모드 (30초, 60초마다 보고)</option></select>");
+  h += F("<h3>인원 세기</h3>");
+  h += "<label>설치 방향</label><select name=mount><option value=1" + String(c.mount == 1 ? " selected" : "") + ">벽·정면 (앞을 봄)</option><option value=0" + String(c.mount == 0 ? " selected" : "") + ">천장 (아래를 봄)</option></select>";
+  h += "<label>세는 방식</label><select name=src><option value=1" + String(c.src == 1 ? " selected" : "") + ">센서 자체 추적 (권장)</option><option value=0" + String(c.src == 0 ? " selected" : "") + ">반사점 직접 계산</option></select>";
+  h += row("대기 구역 왼쪽 끝 X (m)", "zx0", String(c.zx0, 1), "장치 기준 왼쪽은 음수");
+  h += row("대기 구역 오른쪽 끝 X (m)", "zx1", String(c.zx1, 1), "");
+  h += row("대기 구역 가까운 쪽 (m)", "zy0", String(c.zy0, 1), "장치 앞 거리");
+  h += row("대기 구역 먼 쪽 (m)", "zy1", String(c.zy1, 1), "");
+  h += row("대기로 셀 머문 시간 (초)", "dwell", String(c.dwell, 0), "");
+  h += row("서버 보고 주기 (초)", "report", String(c.report, 0), "");
+  h += row("안 보여도 사람으로 유지 (초)", "hold", String(c.hold, 0), "");
+  h += row("LED 밝기 (0~255)", "ledBri", String(led.bright), "0이면 끔");
+  h += F("<h3>서버 전송</h3>");
+  h += row("서버 주소", "apiUrl", rep.url, "비워 두면 보내지 않음. {id} 는 장치 ID로 바뀜. 예: https://서버/api/devices/{id}/reports");
+  h += row("장치 ID", "devId", rep.devId, "");
+  h += String("<label>장치 키</label><input name=devKey type=password placeholder='") + (rep.devKey.length() ? "저장됨 (바꿀 때만 입력)" : "없음") + "'><label style='font-size:14px'><input type=checkbox name=clearKey value=1 style='width:auto'> 키 지우기</label>";
+  h += row("키를 담을 헤더 이름", "keyHeader", rep.keyHeader, "예: X-Device-Key 또는 Authorization (이때 키에 'Bearer ...' 까지 입력)");
+  h += "<label>보낼 내용 틀 (비우면 기본 형식)</label><textarea name=tmpl rows=4>" + htmlEsc(rep.tmpl) + "</textarea><div class=g>쓸 수 있는 값: {deviceId} {seq} {measuredAt} {avgWaiting} {maxWaiting} {samples} {people} {inZone} {waiting} {waitingRounded}<br>기본 형식 예: " + htmlEsc(rep.body(Report{0, 0, 1.5, 2, 60, 2, 2, 1})) + "</div>";
+  h += F("<label style='font-size:14px'><input type=checkbox name=test value=1 style='width:auto'> 저장하고 시험 보고 하나 바로 보내기</label>"
+         "<button>저장</button></form><p><a href=/>실시간 화면</a> · <a href=/wifi>Wi-Fi 설정</a></p>");
+  return h;
+}
+
 void setupRoutes() {
   server.on("/data", handleData);
   // HTTP로 펌웨어 올리기: curl -F "f=@radar_wifi.ino.bin" "http://<IP>/update?pw=<비밀번호>"
@@ -350,8 +399,9 @@ void setupRoutes() {
   });
   server.on("/count", []() {     // 보드가 판단한 현재 인원 (서버·시연 페이지용)
     char s[200];
-    snprintf(s, sizeof(s), "{\"people\":%d,\"inZone\":%d,\"waiting\":%d,\"sensorTracks\":%d,\"uptime\":%lu}",
-             counter.people, counter.inZone, counter.waiting, counter.rawSensor, (unsigned long)(millis() / 1000));
+    snprintf(s, sizeof(s), "{\"people\":%d,\"inZone\":%d,\"waiting\":%d,\"sensorTracks\":%d,\"uptime\":%lu,\"sent\":%lu,\"pending\":%d,\"lastCode\":%d}",
+             counter.people, counter.inZone, counter.waiting, counter.rawSensor, (unsigned long)(millis() / 1000),
+             (unsigned long)rep.sent, rep.pending(), rep.lastCode);
     server.sendHeader("Access-Control-Allow-Origin", "*");
     server.send(200, "application/json", s);
   });
@@ -360,6 +410,23 @@ void setupRoutes() {
     server.send(200, "application/json", "{\"ok\":true}");
   });
   server.on("/reset", HTTP_POST, []() { server.send(200, "application/json", "{\"ok\":true}"); delay(300); ESP.restart(); });
+  server.on("/settings", HTTP_GET, []() { server.send(200, "text/html; charset=utf-8", settingsPage("")); });
+  server.on("/settings", HTTP_POST, []() {
+    String msg;
+    const char *ckeys[] = {"mount", "src", "zx0", "zx1", "zy0", "zy1", "dwell", "report", "hold"};
+    for (auto k : ckeys) if (server.hasArg(k) && server.arg(k).length()) counter.set(cprefs, k, server.arg(k));
+    counter.reset();
+    const char *rkeys[] = {"apiUrl", "devId", "keyHeader", "tmpl"};
+    for (auto k : rkeys) if (server.hasArg(k)) rep.set(k, server.arg(k));
+    if (server.arg("devKey").length()) rep.set("devKey", server.arg("devKey"));   // 비워 두면 그대로
+    if (server.arg("clearKey") == "1") rep.set("devKey", "");
+    if (server.hasArg("ledBri") && server.arg("ledBri").length()) { cprefs.putInt("ledBri", server.arg("ledBri").toInt()); led.begin(cprefs.getInt("ledPin", -1), cprefs.getInt("ledBri", 40)); }
+    String mode = server.arg("mode");
+    if (mode == "demo" || mode == "normal") runCommand(mode);
+    if (server.arg("test") == "1") runCommand("report now");
+    emit("# 설정 화면에서 바꿈: " + counter.describe());
+    server.send(200, "text/html; charset=utf-8", settingsPage("저장했습니다."));
+  });
   server.on("/save", HTTP_POST, handleSave);
   server.on("/wifistatus", []() {
     bool ok = WiFi.status() == WL_CONNECTED && (!pendingSsid.length() || WiFi.SSID() == pendingSsid);
@@ -454,6 +521,7 @@ void setup() {
   prefs.begin("wifi", false);
   cprefs.begin("count", false);
   counter.load(cprefs);
+  rep.begin(cprefs, [](const String &s) { emit(s); });
   led.begin(cprefs.getInt("ledPin", -1), cprefs.getInt("ledBri", 40));
   led.set(StatusLed::BOOT);
   delay(800);
@@ -510,7 +578,10 @@ void loop() {
     for (int i = 0; i < n; i++)
       emitf("H,%d,%d,%d,%d,%d", ps[i].id, (int)lroundf(ps[i].a * 1000), (int)lroundf(ps[i].b * 1000), (int)ps[i].stay, ps[i].zone ? 1 : 0);
     float avg; int mx, smp;
-    if (counter.reportDue(millis(), avg, mx, smp)) emitf("R,%.2f,%d,%d", avg, mx, smp);
+    if (counter.reportDue(millis(), avg, mx, smp)) {
+      uint32_t s = rep.push(avg, mx, smp, counter.people, counter.inZone, counter.waiting);
+      emitf("R,%.2f,%d,%d,%lu", avg, mx, smp, (unsigned long)s);   // 마지막 = 보고 번호 (서버 값과 맞춰 보는 용도)
+    }
   }
   if (millis() - lastIpMsg >= 30000) {
     lastIpMsg = millis();
