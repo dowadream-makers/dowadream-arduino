@@ -81,6 +81,7 @@ void emit(const String &s) {
   xSemaphoreGive(emitLock);
 }
 Reporter rep;
+String adminPw();
 void emitf(const char *fmt, ...) {
   char tmp[160];
   va_list ap; va_start(ap, fmt); vsnprintf(tmp, sizeof(tmp), fmt, ap); va_end(ap);
@@ -153,6 +154,7 @@ void runCommand(String cmd) {
     led.write0(); led.begin(cprefs.getInt("ledPin", -1), cprefs.getInt("ledBri", 40));
     emitf("# LED 핀 %d, 밝기 %d", led.pin, led.bright);
   } else if (cmd.startsWith("set otaPass=")) { cprefs.putString("otaPass", cmd.substring(12)); emit("# OTA 비밀번호 저장, 재시작하면 적용"); }
+  else if (cmd == "unlock") { cprefs.remove("adminPw"); emit("# 잠금 풀림 (관리 비밀번호 지움)"); }
   else if (cmd == "led test") { ledTestUntil = millis() + 8000; emit("# LED 시험: 빨-초-파-흰 8초"); }
   else if (cmd == "demo") {                  // 시연용: 3초 머물면 대기, 10초마다 보고, 끊김 3초
     counter.set(cprefs, "dwell", "3"); counter.set(cprefs, "report", "10"); counter.set(cprefs, "hold", "3");
@@ -331,12 +333,22 @@ void handleSave() {
   server.send(200, "text/html; charset=utf-8", h);
   delay(300);
   if (!portalMode) {       // 다른 Wi-Fi로 옮기는 중 접속이 끊겨도 설정용 Wi-Fi로 다시 들어올 수 있게
-    WiFi.mode(WIFI_AP_STA); WiFi.softAP("Dowadream-Setup"); dns.start(53, "*", WiFi.softAPIP()); portalMode = true; portalSince = millis();
+    WiFi.mode(WIFI_AP_STA); { String pw = adminPw(); if (pw.length() >= 8) WiFi.softAP("Dowadream-Setup", pw.c_str()); else WiFi.softAP("Dowadream-Setup"); } dns.start(53, "*", WiFi.softAPIP()); portalMode = true; portalSince = millis();
   }
   WiFi.disconnect(false);
   WiFi.begin(ssid.c_str(), server.arg("pass").c_str());
   pendingSsid = ssid; pendingAt = millis();
 }
+// ---- 잠금: 관리 비밀번호(보드에만 저장)를 정하면 값을 바꾸는 화면·기능은 비밀번호를 물음 (사용자 이름 admin) ----
+// 실시간 화면(/), /data, /count 는 그대로 열림. 비밀번호를 잊으면 USB로 PC에 꽂고 시리얼로 'unlock' 을 보내면 지워짐
+String adminPw() { return cprefs.getString("adminPw", ""); }
+bool authed() {
+  String pw = adminPw();
+  if (!pw.length() || server.authenticate("admin", pw.c_str())) return true;
+  server.requestAuthentication(BASIC_AUTH, "Dowadream", "비밀번호가 필요합니다");
+  return false;
+}
+
 String settingsPage(const String &msg) {
   const CounterCfg &c = counter.cfg;
   auto row = [](const char *label, const char *name, const String &val, const char *hint) {
@@ -371,6 +383,12 @@ String settingsPage(const String &msg) {
   h += String("<label>장치 키</label><input name=devKey type=password placeholder='") + (rep.devKey.length() ? "저장됨 (바꿀 때만 입력)" : "없음") + "'><label style='font-size:14px'><input type=checkbox name=clearKey value=1 style='width:auto'> 키 지우기</label>";
   h += row("키를 담을 헤더 이름", "keyHeader", rep.keyHeader, "예: X-Device-Key 또는 Authorization (이때 키에 'Bearer ...' 까지 입력)");
   h += "<label>보낼 내용 틀 (비우면 기본 형식)</label><textarea name=tmpl rows=4>" + htmlEsc(rep.tmpl) + "</textarea><div class=g>쓸 수 있는 값: {deviceId} {seq} {measuredAt} {avgWaiting} {maxWaiting} {samples} {people} {inZone} {waiting} {waitingRounded}<br>기본 형식 예: " + htmlEsc(rep.body(Report{0, 0, 1.5, 2, 60, 2, 2, 1})) + "</div>";
+  h += F("<h3>잠금</h3>");
+  h += String("<p class=g>") + (adminPw().length() ? "잠금 켜짐: 설정·Wi-Fi 화면은 사용자 이름 <b>admin</b>과 관리 비밀번호를 물어봅니다. 설정용 Wi-Fi(Dowadream-Setup)도 같은 비밀번호로 잠깁니다."
+                                                    : "잠금 꺼짐: 같은 Wi-Fi의 누구나 설정을 바꿀 수 있습니다.") + "</p>";
+  h += F("<label>관리 비밀번호 새로 정하기 (8자 이상, 바꿀 때만 입력)</label><input name=newPw type=password autocomplete=new-password>"
+         "<label>한 번 더</label><input name=newPw2 type=password autocomplete=new-password>"
+         "<div class=g>잊으면: 장치를 USB로 PC에 꽂고 시리얼(115200)로 unlock 을 보내면 잠금이 풀립니다.</div>");
   h += F("<label style='font-size:14px'><input type=checkbox name=test value=1 style='width:auto'> 저장하고 시험 보고 하나 바로 보내기</label>"
          "<button>저장</button></form><p><a href=/>실시간 화면</a> · <a href=/wifi>Wi-Fi 설정</a></p>");
   return h;
@@ -406,13 +424,21 @@ void setupRoutes() {
     server.send(200, "application/json", s);
   });
   server.on("/cmd", HTTP_POST, []() {   // 시리얼 명령과 같은 것 (예: set dwell=30, demo, show)
+    if (!authed()) return;
     runCommand(server.arg("c"));
     server.send(200, "application/json", "{\"ok\":true}");
   });
-  server.on("/reset", HTTP_POST, []() { server.send(200, "application/json", "{\"ok\":true}"); delay(300); ESP.restart(); });
-  server.on("/settings", HTTP_GET, []() { server.send(200, "text/html; charset=utf-8", settingsPage("")); });
+  server.on("/reset", HTTP_POST, []() { if (!authed()) return; server.send(200, "application/json", "{\"ok\":true}"); delay(300); ESP.restart(); });
+  server.on("/settings", HTTP_GET, []() { if (!authed()) return; server.send(200, "text/html; charset=utf-8", settingsPage("")); });
   server.on("/settings", HTTP_POST, []() {
-    String msg;
+    if (!authed()) return;
+    String msg = "저장했습니다.";
+    String np = server.arg("newPw");
+    if (np.length()) {
+      if (np.length() < 8) msg = "관리 비밀번호는 8자 이상이어야 합니다. (비밀번호만 저장 안 됨)";
+      else if (np != server.arg("newPw2")) msg = "두 비밀번호가 다릅니다. (비밀번호만 저장 안 됨)";
+      else { cprefs.putString("adminPw", np); msg = "저장했고 잠금을 켰습니다. 다음부터 사용자 이름 admin 과 이 비밀번호로 들어옵니다."; emit("# 잠금 켜짐"); }
+    }
     const char *ckeys[] = {"mount", "src", "zx0", "zx1", "zy0", "zy1", "dwell", "report", "hold"};
     for (auto k : ckeys) if (server.hasArg(k) && server.arg(k).length()) counter.set(cprefs, k, server.arg(k));
     counter.reset();
@@ -425,9 +451,9 @@ void setupRoutes() {
     if (mode == "demo" || mode == "normal") runCommand(mode);
     if (server.arg("test") == "1") runCommand("report now");
     emit("# 설정 화면에서 바꿈: " + counter.describe());
-    server.send(200, "text/html; charset=utf-8", settingsPage("저장했습니다."));
+    server.send(200, "text/html; charset=utf-8", settingsPage(msg));
   });
-  server.on("/save", HTTP_POST, handleSave);
+  server.on("/save", HTTP_POST, []() { if (authed()) handleSave(); });
   server.on("/wifistatus", []() {
     bool ok = WiFi.status() == WL_CONNECTED && (!pendingSsid.length() || WiFi.SSID() == pendingSsid);
     bool fail = !ok && pendingAt && millis() - pendingAt > 20000;
@@ -437,10 +463,11 @@ void setupRoutes() {
     server.send(200, "application/json", s);
   });
   server.on("/forget", HTTP_POST, []() {
+    if (!authed()) return;
     for (int i = 0; i < NSAVED; i++) { prefs.remove(("s" + String(i)).c_str()); prefs.remove(("p" + String(i)).c_str()); }
     server.send(200, "text/html; charset=utf-8", setupPage("저장된 Wi-Fi를 모두 지웠습니다."));
   });
-  server.on("/wifi", []() { server.send(200, "text/html; charset=utf-8", setupPage("")); });
+  server.on("/wifi", []() { if (!authed()) return; server.send(200, "text/html; charset=utf-8", setupPage("")); });
   server.on("/", []() { server.send_P(200, "text/html; charset=utf-8", PAGE_HTML); });   // 실시간 화면 (인터넷 없어도 됨)
   server.onNotFound([]() {   // 보드 자체 Wi-Fi에 붙은 휴대폰의 자동 팝업: Wi-Fi 저장 전엔 설정, 후엔 실시간 화면
     if (portalMode) {
@@ -454,7 +481,7 @@ void startPortal(const char *why) {
   portalMode = true; portalSince = millis();
   WiFi.mode(WIFI_AP_STA);
   WiFi.setTxPower(TX_POWER);
-  WiFi.softAP("Dowadream-Setup");
+  { String pw = adminPw(); if (pw.length() >= 8) WiFi.softAP("Dowadream-Setup", pw.c_str()); else WiFi.softAP("Dowadream-Setup"); }
   dns.start(53, "*", WiFi.softAPIP());
   emitf("# %s -> 보드 자체 Wi-Fi 'Dowadream-Setup' 열림. 휴대폰으로 접속 후 실시간 화면 http://192.168.4.1 , Wi-Fi 설정 http://192.168.4.1/wifi", why);
 }
