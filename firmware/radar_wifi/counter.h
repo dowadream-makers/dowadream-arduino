@@ -22,7 +22,7 @@ struct CounterCfg {
   float zx0 = -2.0f, zx1 = 2.0f, zy0 = 0.8f, zy1 = 3.0f;  // 대기 구역 (m)
   float dwell = 30.0f;      // s 이상 머물면 '대기'
   float report = 60.0f;     // s 마다 보고
-  int src = 0;              // 0 반사 점으로 직접 셈, 1 센서 자체 추적 사용
+  int src = 1;              // 1 센서 자체 추적 사용(기본, 2026-12-06 실측에서 더 정확), 0 반사 점으로 직접 셈
 };
 
 class PeopleCounter {
