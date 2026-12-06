@@ -499,7 +499,8 @@ void connectWifi() {
   WiFi.begin(ssid.c_str(), pass.c_str());
   emitf("# Wi-Fi '%s' 연결 중...", ssid.c_str());
   uint32_t t = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t < 15000) { delay(40); led.update(); }
+  led.set(StatusLed::CONNECTING);
+  while (WiFi.status() != WL_CONNECTED && millis() - t < 15000) { delay(30); led.update(); }
   if (WiFi.status() != WL_CONNECTED) { startPortal("Wi-Fi 연결 실패"); return; }
   onConnected();
 }
@@ -581,10 +582,14 @@ void loop() {
   uint32_t nowL = millis();
   if (nowL < ledTestUntil) led.set(StatusLed::TEST);
   else if (nowL - lastOk > 3000) led.set(StatusLed::NO_SENSOR);
+  else if (WiFi.status() != WL_CONNECTED && (pendingAt && nowL - pendingAt < 25000)) led.set(StatusLed::CONNECTING);   // 설정 화면에서 저장한 직후
   else if (portalMode && WiFi.status() != WL_CONNECTED) led.set(StatusLed::PORTAL);
+  else if (WiFi.status() != WL_CONNECTED) led.set(StatusLed::CONNECTING);   // 끊겨서 다시 붙는 중 (1분 지나면 설정 모드)
   else if (counter.waiting > 0) led.set(StatusLed::WAITING);
   else if (counter.inZone > 0) led.set(StatusLed::PRESENT);
   else led.set(StatusLed::IDLE);
+  // 서버 주소가 있는데 마지막 전송이 실패했거나 보고가 쌓이면 3초마다 빨강 번쩍
+  led.alert = rep.url.length() && ((rep.lastCode != 0 && (rep.lastCode < 200 || rep.lastCode >= 300)) || rep.pending() > 2);
   led.update();
 
   if (millis() - lastStat >= 3000) {
