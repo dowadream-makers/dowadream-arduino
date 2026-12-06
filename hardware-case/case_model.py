@@ -41,6 +41,13 @@ body = body.union(mark)
 # 옆면(짧은 벽): ESP32 USB, 배터리 충전
 body = body.cut(cq.Workplane("YZ").workplane(offset=-OL/2-1).center(0, FLOOR+20).rect(40,16).extrude(WALL+4))
 body = body.cut(cq.Workplane("YZ").workplane(offset=OL/2-WALL-3).center(0, FLOOR+SHELF_Z+3+7.5).rect(36,12).extrude(WALL+4))
+# 보조배터리(모즈온 MOZ-BT5000A 62x99.5x15): 단자 3개가 짧은 면, 전원 버튼은 긴 옆면(단자 쪽 끝에서 약 24mm [사진으로 추정])
+# 배터리 단자 면을 충전 구멍 쪽 벽에서 35mm 띄워 USB-A 출력 플러그가 들어갈 자리를 둠
+BAT_PORT_X = IL/2 - 35.0
+BAT_BTN_X = BAT_PORT_X - 24.0
+BAT_ZC = FLOOR + SHELF_Z + 3 + 7.5
+# 전원 버튼 구멍: 세웠을 때 윗면(+y 벽), 펜 끝으로 누름
+body = body.cut(cq.Workplane("XZ", origin=(0, OW/2+1, 0)).center(BAT_BTN_X, BAT_ZC).slot2D(18, 10).extrude(WALL+2))
 # 통풍: 세웠을 때 아랫면(-y 벽)에만, 눈에 안 띄게
 for i in range(-5,6):
     body = body.cut(cq.Workplane("XY").workplane(offset=FLOOR+12).center(i*12, -(OW/2-WALL/2)).box(3, WALL+2, 40, centered=(True,True,False)))
@@ -70,6 +77,8 @@ lid = lid.cut(arrow.translate((0, -8, -0.6)))   # 위쪽을 가리키는 화살�
 
 # ---- 선반 ----
 shelf = cq.Workplane("XY").rect(IL-4, 58).extrude(3).edges("|Z").fillet(1.5)
+# 배터리 뒤쪽 끝을 받치는 턱(높이 2.5): 배터리를 여기 밀어 붙이면 버튼이 구멍에, 단자 앞에 35mm가 남음
+shelf = shelf.union(cq.Workplane("XY").workplane(offset=3).center(BAT_PORT_X-99.5-0.5-1.0, 0).box(2, 50, 2.5, centered=(True,True,False)))
 
 # ---- 탁자 거치대 ----
 ST_W, ST_D, ST_T, UP_H, HOLE_Z = 110.0, 125.0, 5.0, 108.0, 75.0
